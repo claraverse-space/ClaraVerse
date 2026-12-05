@@ -48,6 +48,7 @@ type ImageGenerationRequest struct {
 	Size           string `json:"size,omitempty"`
 	Quality        string `json:"quality,omitempty"` // "standard" or "hd" (DALL-E 3 only)
 	ResponseFormat string `json:"response_format"`
+	OutputFormat   string `json:"output_format,omitempty"`
 }
 
 // ChutesImageRequest represents the Chutes API request format
@@ -97,8 +98,9 @@ var ImageSizePresets = map[string]struct {
 type ImageGenerationResponse struct {
 	Created int64 `json:"created"`
 	Data    []struct {
-		B64JSON string `json:"b64_json,omitempty"`
-		URL     string `json:"url,omitempty"`
+		B64JSON string          `json:"b64_json,omitempty"`
+		URL     string          `json:"url,omitempty"`
+		Error   json.RawMessage `json:"error,omitempty"`
 	} `json:"data"`
 }
 
@@ -437,13 +439,25 @@ func executeOpenAIImageGeneration(config *ImageProviderConfig, prompt, model str
 		ResponseFormat: "b64_json",
 	}
 
+	baseURL := config.BaseURL
+	client := &http.Client{Timeout: 180 * time.Second}
+	isH3 := model == "MiniMax-H3-Image" || model == "MiniMax-H3-Image-Highspeed"
+	if isH3 {
+		// The cache and plot renderer both expect PNG. H3 defaults to JPEG.
+		reqBody.OutputFormat = "png"
+		baseURL = strings.TrimSuffix(strings.TrimRight(baseURL, "/"), "/v1")
+		client.Timeout = 10 * time.Minute
+		// A redirect can replay a billable generation request.
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+
 	jsonBody, err := json.Marshal(reqBody)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	// Create HTTP request
-	url := fmt.Sprintf("%s/v1/images/generations", config.BaseURL)
+	url := fmt.Sprintf("%s/v1/images/generations", baseURL)
 	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonBody))
 	if err != nil {
 		return "", fmt.Errorf("failed to create request: %w", err)
@@ -454,8 +468,6 @@ func executeOpenAIImageGeneration(config *ImageProviderConfig, prompt, model str
 		req.Header.Set("Authorization", "Bearer "+config.APIKey)
 	}
 
-	// Execute request with timeout (image generation can take a while)
-	client := &http.Client{Timeout: 180 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("image generation request failed: %w", err)
@@ -480,6 +492,22 @@ func executeOpenAIImageGeneration(config *ImageProviderConfig, prompt, model str
 
 	if len(genResp.Data) == 0 {
 		return "", fmt.Errorf("no image data in response")
+	}
+
+	if isH3 && genResp.Data[0].B64JSON == "" {
+		// A batch may contain both successful images and per-image errors.
+		for _, image := range genResp.Data[1:] {
+			if image.B64JSON != "" {
+				return image.B64JSON, nil
+			}
+		}
+		var failure struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(genResp.Data[0].Error, &failure); err == nil && failure.Message != "" {
+			return "", fmt.Errorf("image generation failed (%s): %s", failure.Code, failure.Message)
+		}
 	}
 
 	imageData := genResp.Data[0].B64JSON

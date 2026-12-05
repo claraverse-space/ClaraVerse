@@ -216,6 +216,12 @@ Content-Type: application/json
 }
 ```
 
+For MiniMax H3 image generation, enable **Image Generation** on the provider and enter
+the API key for its region. Use `https://api.minimax.io` for the global service
+or `https://api.minimax.cn` for mainland China. Set **Default Model** to
+`MiniMax-H3-Image` or `MiniMax-H3-Image-Highspeed`. The `generate_image` tool
+requests a single PNG and allows up to ten minutes for generation.
+
 ### Update Provider
 
 ```http
